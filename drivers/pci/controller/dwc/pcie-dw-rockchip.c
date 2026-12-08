@@ -12,6 +12,7 @@
 #include <linux/clk.h>
 #include <linux/gpio/consumer.h>
 #include <linux/hw_bitfield.h>
+#include <linux/interrupt.h>
 #include <linux/irqchip/chained_irq.h>
 #include <linux/irqdomain.h>
 #include <linux/mfd/syscon.h>
@@ -154,6 +155,16 @@ static void rockchip_pcie_intx_handler(struct irq_desc *desc)
 
 	reg = rockchip_pcie_readl_apb(rockchip, PCIE_CLIENT_INTR_STATUS_LEGACY);
 
+	/* diagnostic: confirm whether this handler runs at all during a resume storm, regardless of reg value */
+	static unsigned long call_count;
+
+	call_count++;
+	/* Diagnostic disabled: STR resume is fixed now; this pr_emerg() was flooding every SSH session during normal boot. Kept here, not removed, in case a future resume regression needs it again.
+	if ( (call_count % 1000) == 0 )
+		pr_emerg("rockchip_pcie_intx_handler: calls=%lu legacy status=0x%lx\n",
+			 call_count, reg);
+	*/
+
 	for_each_set_bit(hwirq, &reg, 4)
 		generic_handle_domain_irq(rockchip->irq_domain, hwirq);
 
@@ -198,6 +209,13 @@ static int rockchip_pcie_init_irq_domain(struct rockchip_pcie *rockchip)
 {
 	struct device *dev = rockchip->pci.dev;
 	struct device_node *intc;
+
+	/*
+	 * dw_pcie_resume_noirq() calls ->init() again. Recreating the domain
+	 * would orphan the INTx mappings already handed out to PCI devices.
+	 */
+	if (rockchip->irq_domain)
+		return 0;
 
 	intc = of_get_child_by_name(dev->of_node, "legacy-interrupt-controller");
 	if (!intc) {
@@ -952,7 +970,7 @@ static int rockchip_pcie_suspend(struct device *dev)
 	return 0;
 }
 
-static int rockchip_pcie_resume(struct device *dev)
+static int rockchip_pcie_resume_noirq(struct device *dev)
 {
 	struct rockchip_pcie *rockchip = dev_get_drvdata(dev);
 	struct dw_pcie *pci = &rockchip->pci;
@@ -982,9 +1000,6 @@ static int rockchip_pcie_resume(struct device *dev)
 	}
 
 	reset_control_deassert(rockchip->rst);
-
-	rockchip_pcie_writel_apb(rockchip, FIELD_PREP_WM16(0xffff, rockchip->intx),
-				 PCIE_CLIENT_INTR_MASK_LEGACY);
 
 	rockchip_pcie_enable_enhanced_ltssm_control_mode(rockchip, 0);
 	rockchip_pcie_set_controller_mode(rockchip, PCIE_CLIENT_MODE_RC);
@@ -1016,6 +1031,47 @@ err_disable_regulator:
 err_disable_clk:
 	clk_bulk_disable_unprepare(rockchip->clk_cnt, rockchip->clks);
 	return ret;
+}
+
+/* bug: unmasking legacy INTx in resume_noirq races ahead of nvme's own resume, storming on its still-pending irq; fix: unmask only after all child devices (nvme included) have finished resuming */
+// static int rockchip_pcie_resume(struct device *dev)
+// {
+// 	struct rockchip_pcie *rockchip = dev_get_drvdata(dev);
+
+// 	rockchip_pcie_writel_apb(rockchip, FIELD_PREP_WM16(0xffff, rockchip->intx),
+// 				 PCIE_CLIENT_INTR_MASK_LEGACY);
+
+// 	return 0;
+// }
+
+static int rockchip_pcie_resume(struct device *dev)
+{
+	struct rockchip_pcie *rockchip = dev_get_drvdata(dev);
+	u32 mask = 0;
+	int hwirq;
+	for (hwirq = 0; hwirq < PCI_NUM_INTX; hwirq++) {
+		unsigned int virq = irq_find_mapping(rockchip->irq_domain, hwirq);
+		struct irq_data *d = virq ? irq_get_irq_data(virq) : NULL;
+
+		/* diagnostic: virq and irq-core state for each INTx line */
+		dev_info(dev, "resume: INTx hwirq=%d virq=%u core_masked=%d core_disabled=%d\n",
+			 hwirq, virq,
+			 d ? irqd_irq_masked(d) : -1,
+			 d ? irqd_irq_disabled(d) : -1);
+
+		if (!virq || irqd_irq_masked(irq_get_irq_data(virq)))
+			mask |= BIT(hwirq);
+	}
+	dev_info(dev, "resume: saved intx=0x%08x hw MASK_LEGACY before=0x%08x STATUS_LEGACY=0x%08x new mask=0x%x\n",
+		 rockchip->intx,
+		 rockchip_pcie_readl_apb(rockchip, PCIE_CLIENT_INTR_MASK_LEGACY),
+		 rockchip_pcie_readl_apb(rockchip, PCIE_CLIENT_INTR_STATUS_LEGACY),
+		 mask);
+	rockchip_pcie_writel_apb(rockchip, FIELD_PREP_WM16(0xf, mask),
+				 PCIE_CLIENT_INTR_MASK_LEGACY);
+	dev_info(dev, "resume: hw MASK_LEGACY after=0x%08x\n",
+		 rockchip_pcie_readl_apb(rockchip, PCIE_CLIENT_INTR_MASK_LEGACY));
+	return 0;
 }
 
 static const struct rockchip_pcie_of_data rockchip_pcie_rc_of_data_rk3568 = {
@@ -1050,7 +1106,8 @@ static const struct of_device_id rockchip_pcie_of_match[] = {
 
 static const struct dev_pm_ops rockchip_pcie_pm_ops = {
 	NOIRQ_SYSTEM_SLEEP_PM_OPS(rockchip_pcie_suspend,
-				  rockchip_pcie_resume)
+				  rockchip_pcie_resume_noirq)
+	SYSTEM_SLEEP_PM_OPS(NULL, rockchip_pcie_resume)
 };
 
 static struct platform_driver rockchip_pcie_driver = {
