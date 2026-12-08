@@ -191,6 +191,7 @@ struct rockchip_spi {
 	bool target_abort;
 	bool cs_inactive; /* spi target transmission stop when cs inactive */
 	bool cs_high_supported; /* native CS supports active-high polarity */
+	bool cs_actual;
 
 	struct spi_transfer *xfer; /* Store xfer temporarily */
 };
@@ -240,18 +241,11 @@ static void rockchip_spi_set_cs(struct spi_device *spi, bool enable)
 	bool cs_asserted = spi->mode & SPI_CS_HIGH ? enable : !enable;
 	bool cs_actual;
 
-	/*
-	 * SPI subsystem tries to avoid no-op calls that would break the PM
-	 * refcount below. It can't however for the first time it is used.
-	 * To detect this case we read it here and bail out early for no-ops.
-	 */
-	if (spi_get_csgpiod(spi, 0))
-		cs_actual = !!(readl_relaxed(rs->regs + ROCKCHIP_SPI_SER) & 1);
-	else
-		cs_actual = !!(readl_relaxed(rs->regs + ROCKCHIP_SPI_SER) &
-			       BIT(spi_get_chipselect(spi, 0)));
+	/* bug: reading ROCKCHIP_SPI_SER before pm_runtime_get_sync() races with a suspended controller and desyncs the get/put pairing below; fix: track cs state in software instead of hardware */
+	cs_actual = rs->cs_actual;
 	if (unlikely(cs_actual == cs_asserted))
 		return;
+	rs->cs_actual = cs_asserted;
 
 	if (cs_asserted) {
 		/* Keep things powered as long as CS is asserted */
