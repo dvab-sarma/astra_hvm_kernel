@@ -14,6 +14,8 @@
 #include <dt-bindings/interrupt-controller/irq.h>
 #include <dt-bindings/interrupt-controller/arm-gic.h>
 
+/delete-node/ &scmi_shmem;
+
 / {
 	model = "Orange Pi 5 Pro";
 	compatible = "rockchip,rk3588s-orangepi-5-pro", "rockchip,rk3588";
@@ -29,20 +31,107 @@
 		#size-cells = <2>;
 		stdout-path = "serial2:1500000n8";
 
-		xen,xen-bootargs = "console=dtuart dtuart=serial2 sync_console dom0_mem=2048M dom0_max_vcpus=2 hmp-unsafe=1 iommu=off bootscrub=0 loglvl=info guest_loglvl=info";
+		/* dom0_max_vcpus=8 is a staged test: vcpu4-7 are still unpinned from AVM's cores pending pvm-cpu-pin.sh/pvm-irq-affinity.sh updates, and loglvl=all/guest_loglvl=all is a temporary debug bump that reintroduces the SIP-SMC gprintk flood/stutter - revert to dom0_max_vcpus=4 and loglvl=warning once done debugging. */
+		xen,xen-bootargs = "console=dtuart dtuart=serial2 dom0_mem=6144M dom0_max_vcpus=8 hmp-unsafe=1 iommu=off pci-passthrough=on bootscrub=0 loglvl=all guest_loglvl=all console_timestamps=boot";
 
 		module@14000000 {
 			compatible = "multiboot,kernel", "multiboot,module";
 			reg = <0x0 0x14000000 0x0 0x06000000>;
-			bootargs = "console=hvc0 rdinit=/sbin/init rw clk_ignore_unused pd_ignore_unused";
+			/*
+			 * xen_blkback.max_ring_page_order=2 was tried and
+			 * REVERTED: real hardware showed it made things *worse*
+			 * (a clean 1GB dd+sync test went from 69s, with
+			 * persistent grants disabled alone, to 157.78s with this
+			 * added on top). Ring order only controls queue depth -
+			 * how many requests can be outstanding at once (32 at
+			 * order 0, 128 at order 2) - it doesn't reduce the fixed
+			 * per-request cost (non-persistent grant map/unmap + the
+			 * IPI/TLB-shootdown broadcast that goes with it on ARM),
+			 * which is what's actually dominating. More outstanding
+			 * requests just means more of them contending for
+			 * blkback's per-ring lock and the same IPI/TLB machinery
+			 * at once - consistent with it getting worse, not better.
+			 */
+			/*
+			 * ignore_loglevel: TEMPORARY DEBUG BUMP, paired with the
+			 * xen,xen-bootargs loglvl=all change above - makes every
+			 * printk() reach PVM's own console regardless of its
+			 * level (KERN_DEBUG included), bypassing the normal
+			 * console_loglevel filter entirely. Remove once done
+			 * debugging - this is pure verbosity, not a functional
+			 * change, but a noisier console has the same general
+			 * flood-risk profile as the Xen-side bump above.
+			 *
+			 * no_console_suspend: keep UART up through STR.
+			 * initcall_debug + pm_debug_messages were dropped:
+			 * the hvc flood died mid-line at pwm-fan return every
+			 * time and hid the next callback.
+			 *
+			 * irqaffinity=0: TEMPORARY STR TEST. IRQ 23 (shared
+			 * PCIe INTx / nvme0q*) is managed — userspace
+			 * smp_affinity_list returns EPERM. Force default
+			 * affinity to CPU0 so completions still land after
+			 * vCPU1-7 stay CPU_OFF. Remove once Dom0 CPU_ON
+			 * after SYSTEM_SUSPEND works.
+			 */
+			bootargs = "console=hvc0 root=/dev/nvme0n1p2 rootwait rw clk_ignore_unused pd_ignore_unused nvme_core.default_ps_max_latency_us=0 pcie_aspm=off pci=noaer fw_devlink=off irqaffinity=0 no_console_suspend driver_async_probe=*";
 		};
 
+		/*
+		 * Not used since root now boots from /dev/mmcblk1p2 directly, and this
+		 * static 256MB reservation was squeezing Xen's memory-bank layout.
+		 * Commented out instead of deleted in case ramdisk boot is needed again.
 		module@1c000000 {
 			compatible = "multiboot,ramdisk", "multiboot,module";
-			reg = <0x0 0x1c000000 0x0 0x08000000>;
+			reg = <0x0 0x1c000000 0x0 0x10000000>;
 		};
+		*/
 
 	};
+
+
+	scmi_shmem: sram@10f000 {
+		compatible = "arm,scmi-shmem";
+		reg = <0x0 0x0010f000 0x0 0x1000>;
+		no-map;
+	};
+
+	reserved-memory {
+		#address-cells = <0x2>;
+		#size-cells = <0x2>;
+		ranges;
+
+		/*
+		 * 1GiB AVM/PVM VRAM carveout. Must sit inside Dom0 RAM so
+		 * Xen's handle_device() → map_range_to_domain() grants
+		 * Dom0 iomem_caps (see xen/arch/arm/device.c). The last
+		 * 1GiB of DRAM (0x3c0000000) is leftover heap — Dom0 has
+		 * no iomem cap there, so xl iomem= returns EPERM.
+		 *
+		 * Host PA 0x80000000 (2GiB–3GiB), same bank as the old
+		 * 4KiB xen-shmem@70000000. Guest IPA is 0x380000000
+		 * (avm.cfg iomem=) — do not identity-map, that overlaps
+		 * GUEST_RAM0. compatible xen,shared-memory-v1 matches
+		 * this tree's existing reserved-memory pattern.
+		 */
+		avm_vram: avm-vram@80000000 {
+			compatible = "xen,shared-memory-v1", "xen,shared-memory";
+			reg = <0x0 0x80000000 0x0 0x40000000>;
+			no-map;
+		};
+
+		/*
+		 * Old 4KiB test window. Overlapped AVM RAM at 0x70000000
+		 * and iomem= typed it as MMIO. Left commented.
+		 * xen-shmem@70000000 {
+		 *     compatible = "xen,shared-memory-v1";
+		 *     reg = <0x0 0x70000000 0x0 0x1000>;
+		 *     no-map;
+		 * };
+		 */
+	};
+
+
 
 	adc-keys {
 		compatible = "adc-keys";
@@ -55,6 +144,27 @@
 			label = "Recovery";
 			linux,code = <KEY_VENDOR>;
 			press-threshold-microvolt = <1800>;
+		};
+	};
+
+	/*
+	 * GPIO1_A4_d: same pin enters STR (KEY_POWER → logind
+	 * HandlePowerKey=suspend) and is a Linux wakeup IRQ.
+	 * Wire a momentary switch to GND; the pinctrl pull-up holds it
+	 * high. GPIO1 is not PMU GPIO0 — TF-A may still drop this bank
+	 * in a deep PD-off sleep. wakeup-source is the Linux/GIC path.
+	 */
+	gpio-keys {
+		compatible = "gpio-keys";
+		pinctrl-names = "default";
+		pinctrl-0 = <&gpio1_a4_str_pin>;
+
+		suspend-wake {
+			label = "GPIO1_A4_d";
+			gpios = <&gpio1 RK_PA4 GPIO_ACTIVE_LOW>;
+			linux,code = <KEY_POWER>;
+			wakeup-source;
+			debounce-interval = <50>;
 		};
 	};
 
@@ -221,6 +331,9 @@
 		regulator-name = "vcc3v3_pcie_eth";
 		regulator-min-microvolt = <3300000>;
 		regulator-max-microvolt = <3300000>;
+		startup-delay-us = <50000>;
+		pinctrl-names = "default";
+		pinctrl-0 = <&vcc3v3_phy1_en>;
 		regulator-boot-on;
 		regulator-always-on;
 		enable-active-high;
@@ -242,8 +355,80 @@
 		 */
 		post-power-on-delay-ms = <200>;
 		reset-gpios = <&gpio0 RK_PD0 GPIO_ACTIVE_LOW>;
+		/*
+		 * &sdio itself is already xen,passthrough (AVM owns the real
+		 * controller); this line is now driven guest-side via
+		 * xen-gpio-backend index 3 ("wifi-reset") instead, so dom0
+		 * must not also claim it here - it was doing so unconditionally
+		 * (CONFIG_PWRSEQ_SIMPLE=y probes this node regardless of &sdio's
+		 * own passthrough status) and stealing the line out from under
+		 * xen-gpio-backend's probe.
+		 */
+		xen,passthrough;
 	};
 
+	/* xen-control backends: real clk/gpio/regulator/reset ownership for AVM's passthrough devices (avm-passthrough.dtb has the matching frontend providers). */
+	xen-clk-backend {
+		compatible = "xen,clk-backend";
+		/*
+		 * &sdio is xen,passthrough, so PVM never probes it and never
+		 * turns on RK3588_PD_SDIO. AVM then hits an SError on the
+		 * first dw_mci HCON/FIFO MMIO. Hold the domain here so the
+		 * register block is actually powered when clocks are enabled.
+		 * sdiom1 pins also only get muxed if a live PVM device claims
+		 * them; without this, WiFi data pins stay unmuxed after boot.
+		 */
+		power-domains = <&power RK3588_PD_SDIO>;
+		pinctrl-names = "default";
+		pinctrl-0 = <&sdiom1_pins>;
+		/* USB2 Type-A PHYs stay in PVM; EHCI/OHCI are passthrough. */
+		phys = <&u2phy2_host>, <&u2phy3_host>;
+		phy-names = "usb2-phy0", "usb2-phy1";
+		clocks = <&hym8563>,
+			 <&cru HCLK_SDIO>, <&cru CCLK_SRC_SDIO>,
+			 <&cru SCLK_SDIO_DRV>, <&cru SCLK_SDIO_SAMPLE>,
+			 <&cru SCLK_UART9>, <&cru PCLK_UART9>,
+			 <&cru REF_CLK_USB3OTG2>, <&cru SUSPEND_CLK_USB3OTG2>,
+			 <&cru ACLK_USB3OTG2>, <&cru CLK_UTMI_OTG2>,
+			 <&cru CLK_PIPEPHY2_PIPE_U3_G>,
+			 <&cru HCLK_HOST0>, <&cru HCLK_HOST_ARB0>,
+			 <&cru ACLK_USB>, <&cru CLK_USB2PHY_HDPTXRXPHY_REF>,
+			 <&cru HCLK_HOST1>, <&cru HCLK_HOST_ARB1>,
+			 <&cru CLK_USB2PHY_HDPTXRXPHY_REF>;
+	};
+
+	xen-gpio-backend {
+		compatible = "xen,gpio-backend";
+		/*
+		 * Hold PD_USB here, not on xen-regulator-backend.
+		 * That backend -EPROBE_DEFER's on bt-vbat; platform then
+		 * detaches the domain and powers USB off, which stalls
+		 * usbdp/u2phy bring-up and can freeze PVM boot.
+		 * GPIO backend probes on the first try.
+		 */
+		power-domains = <&power RK3588_PD_USB>;
+		gpios = <&gpio0 RK_PC5 GPIO_ACTIVE_HIGH>,
+			<&gpio0 RK_PC6 GPIO_ACTIVE_HIGH>,
+			<&gpio0 RK_PD5 GPIO_ACTIVE_HIGH>,
+			<&gpio0 RK_PD0 GPIO_ACTIVE_LOW>,
+			<&gpio0 RK_PA0 GPIO_ACTIVE_HIGH>;
+		gpio-names = "bt-host-wakeup", "bt-device-wakeup", "bt-shutdown", "wifi-reset", "wifi-host-wake";
+	};
+
+	xen-regulator-backend {
+		compatible = "xen,regulator-backend";
+		regulator-names = "bt-vbat", "bt-vddio", "wifi-vmmc", "wifi-vqmmc";
+		bt-vbat-supply = <&vcc_3v3_s3>;
+		bt-vddio-supply = <&vcc_1v8_s3>;
+		wifi-vmmc-supply = <&vcc_3v3_s3>;
+		wifi-vqmmc-supply = <&vccio_sd_s0>;
+	};
+
+	xen-reset-backend {
+		compatible = "xen,reset-backend";
+		resets = <&cru SRST_A_USB3OTG2>;
+		reset-names = "usb3";
+	};
 
 	analog-sound {
 		compatible = "simple-audio-card";
@@ -755,12 +940,8 @@
 	vqmmc-supply = <&vccio_sd_s0>;
 	pinctrl-0 = <&sdiom1_pins>;
 	sd-uhs-sdr104;
-	/*
-	 * Disabled for the Xen control dom0: the SDIO Wi-Fi power-up path
-	 * (mmc-pwrseq + CIU clock setup) deterministically hangs dom0 during
-	 * probe, and a control dom0 has no need for Wi-Fi. Re-enable later
-	 * (or assign to the Android VM) once bring-up is stable.
-	 */
+	/* Reserved for AVM via dtdev_noiommu= - hidden from dom0's own device tree. */
+	xen,passthrough;
 	status = "okay";
 
 	brcmf: wifi@1 {
@@ -990,15 +1171,60 @@
 };
 
 /*
- * Xen's dom0 device-tree builder cannot route the PCIe controllers' nested
- * "legacy-interrupt-controller" nodes: those subnodes have no "compatible", so
- * Xen treats them as passthrough devices and platform_get_irq() fails, aborting
- * dom0 setup ("Could not set up d0 guest OS (rc = -22)"). A minimal control
- * dom0 does not need PCIe, so remove both controllers entirely. Deleting only
- * the child would leave a dangling phandle in the parent's interrupt-map.
+ * pcie2x1l1 (fe180000) and pcie2x1l2 (fe190000) each declare their "legacy"
+ * GIC SPI twice: once on the controller node itself (interrupt-names =
+ * "legacy", IRQ_TYPE_LEVEL_HIGH) and again on the legacy-interrupt-controller
+ * child (IRQ_TYPE_EDGE_RISING), both referencing the same physical SPI.
+ * Xen's dom0 IRQ-passthrough walker isn't PCI-aware and tries to route both,
+ * and a physical GIC SPI can't be both level- and edge-triggered at once,
+ * which is what actually produced:
+ *   "Unable to get irq 0 for .../legacy-interrupt-controller"
+ *   "Device tree generation failed (-1)"
+ *   "Could not set up d0 guest OS (rc = -22)"
+ *
+ * An earlier version of this fix dropped the "legacy" entry from the parent
+ * node instead - that avoided the Xen panic but broke the Linux driver:
+ * rockchip_pcie_host_init() in pcie-dw-rockchip.c calls
+ * of_irq_get_byname(dev->of_node, "legacy") on the *parent* node to get the
+ * INTx dispatch IRQ, so removing it there made probe fail with
+ * "probe with driver rockchip-dw-pcie failed with error -61" (-ENODATA,
+ * from of_property_match_string() not finding "legacy" in interrupt-names).
+ * The legacy-interrupt-controller child's own "interrupts" property is never
+ * read by the driver - rockchip_pcie_init_irq_domain() only uses the child
+ * node's fwnode as a label for a software irq_domain, never calls
+ * of_irq_get() on it. So the correct fix is the other way around: keep
+ * "legacy" on the parent (Linux needs it), delete the duplicate "interrupts"
+ * property from the child instead (Xen doesn't need it, Linux never reads
+ * it).
  */
-/delete-node/ &pcie2x1l1;
-/delete-node/ &pcie2x1l2;
+
+&pcie2x1l1_intc {
+	/delete-property/ interrupts;
+};
+
+&pcie2x1l2_intc {
+	/delete-property/ interrupts;
+};
+
+&pcie2x1l2 {
+	vpcie3v3-supply = <&vcc3v3_pcie_eth>;
+	reset-gpios = <&gpio3 RK_PD1 GPIO_ACTIVE_HIGH>;
+	status = "okay";
+};
+
+&pcie2x1l1 {
+	pinctrl-names = "default";
+	pinctrl-0 = <&pcie30x1m1_1_clkreqn &pcie30x1m1_1_waken>;
+	reset-gpios = <&gpio4 RK_PA2 GPIO_ACTIVE_HIGH>;
+	supports-clkreq;
+	aspm-no-l0s;
+	max-link-speed = <2>;
+	status = "okay";
+};
+
+&gmac1 {
+	status = "disabled";
+};
 
 /*
  * The ARM SMMU-v3 (MMU-600) instances must not be owned by a Xen dom0. Xen was
@@ -1008,6 +1234,11 @@
  * DMA and also triggers a Rockchip SIP SMC storm (0x82000003) that Xen does not
  * forward. Disable them so dom0 leaves the SMMUs alone; client devices then fall
  * back to direct (1:1) DMA, which is what a direct-mapped dom0 needs.
+ *
+ * Confirmed again on real hardware: enabling mmu600_pcie alone (dom0-owned,
+ * iommu=off) caused the SMMU's own CMD_SYNC to time out mid-NVMe-reset,
+ * failing the reset outright and shutting down the ext4 journal - worse than
+ * the pre-existing legacy-INTx bug being investigated. Keep disabled.
  */
 &mmu600_pcie {
 	status = "disabled";
@@ -1034,6 +1265,12 @@
 	headphone {
 		hp_det: hp-det {
 			rockchip,pins = <1 RK_PD5 RK_FUNC_GPIO &pcfg_pull_none>;
+		};
+	};
+
+	suspend-wake {
+		gpio1_a4_str_pin: gpio1-a4-str {
+			rockchip,pins = <1 RK_PA4 RK_FUNC_GPIO &pcfg_pull_up>;
 		};
 	};
 
@@ -1095,6 +1332,15 @@
 		};
 	};
 
+	ethernet {
+		vcc3v3_phy1_en: vcc3v3-phy1-en {
+			rockchip,pins = <3 RK_PB7 RK_FUNC_GPIO &pcfg_pull_none>;
+		};
+		pcie2x1l2_rstn: pcie2x1l2-rstn {
+			rockchip,pins = <3 RK_PD1 RK_FUNC_GPIO &pcfg_pull_none>;
+		};
+	};
+
 	pcie {
 
 		pcie_clkreq: pcie-clkreq {
@@ -1119,6 +1365,7 @@
 	status = "okay";
 };
 
+/* TESTING: host0/host1 EHCI+OHCI and u2phy2/u2phy3 enabled to isolate whether the unmerged phy-rockchip-inno-usb2 clock-fix bug is behind the regulator.15/vdd_log_s0 resume hang. */
 &u2phy0 {
 	status = "okay";
 };
@@ -1150,20 +1397,25 @@
 	status = "okay";
 };
 
+/* TESTING: all 6 xen,passthrough; markings below are temporarily commented out so PVM's own kernel can see these USB controllers for avm.cfg's vhostinput= keyboard/mouse forwarding; revert by uncommenting all 6 and restoring avm.cfg's matching USB entries. */
 &usb_host0_ehci {
 	status = "okay";
+	/* xen,passthrough; */
 };
 
 &usb_host0_ohci {
 	status = "okay";
+	/* xen,passthrough; */
 };
 
 &usb_host1_ehci {
 	status = "okay";
+	/* xen,passthrough; */
 };
 
 &usb_host1_ohci {
 	status = "okay";
+	/* xen,passthrough; */
 };
 
 
@@ -1173,11 +1425,14 @@
 	//usb-role-switch;
 	extcon = <&u2phy0>;
 	//role-switch-default-mode = "peripheral";
+	/* xen,passthrough; */
 	status = "okay";
 };
 
 &usb_host2_xhci {
-	status = "disabled";
+	status = "okay";
+	/* Reserved for AVM via dtdev_noiommu= - hidden from dom0's own device tree. */
+	/* xen,passthrough; */
 };
 
 &usbdp_phy0 {
@@ -1242,6 +1497,8 @@
 };
 
 &uart9 {
+	/* Reserved for AVM via dtdev_noiommu= - hidden from dom0's own device tree. */
+	xen,passthrough;
 	status = "okay";
 	pinctrl-names = "default";
 	pinctrl-0 = <&uart9m2_xfer &uart9m2_ctsn>;
