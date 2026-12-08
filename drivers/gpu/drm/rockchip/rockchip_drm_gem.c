@@ -4,8 +4,11 @@
  * Author:Mark Yao <mark.yao@rock-chips.com>
  */
 
+#include <linux/bits.h>
 #include <linux/dma-buf.h>
+#include <linux/gfp.h>
 #include <linux/iommu.h>
+#include <linux/mutex.h>
 #include <linux/vmalloc.h>
 
 #include <drm/drm.h>
@@ -19,6 +22,81 @@
 
 #include "rockchip_drm_drv.h"
 #include "rockchip_drm_gem.h"
+
+/*
+ * TEST: map the whole 1GiB AVM carveout into vop_mmu once.
+ * Mali already writes host PA 0x80000000+. VOP programs an IOVA; this
+ * PTE makes that IOVA fetch the same DRAM. GPU page tables are untouched.
+ */
+#define AVM_VRAM_PHYS	0x80000000ULL
+#define AVM_VRAM_SIZE	0x40000000ULL
+
+static DEFINE_MUTEX(avm_vram_lock);
+static struct drm_mm_node avm_vram_mm;
+static dma_addr_t avm_vram_iova;
+static bool avm_vram_mapped;
+
+static int rockchip_avm_vram_ensure(struct drm_device *drm)
+{
+	struct rockchip_drm_private *private = drm->dev_private;
+	int ret;
+
+	if (!private->domain)
+		return -ENODEV;
+
+	mutex_lock(&avm_vram_lock);
+	if (avm_vram_mapped) {
+		mutex_unlock(&avm_vram_lock);
+		return 0;
+	}
+
+	mutex_lock(&private->mm_lock);
+	ret = drm_mm_insert_node_generic(&private->mm, &avm_vram_mm,
+					 AVM_VRAM_SIZE, PAGE_SIZE, 0, 0);
+	mutex_unlock(&private->mm_lock);
+	if (ret) {
+		DRM_ERROR("avm-vram: no 1GiB IOVA in vop_mmu (%d)\n", ret);
+		mutex_unlock(&avm_vram_lock);
+		return ret;
+	}
+
+	ret = iommu_map(private->domain, avm_vram_mm.start, AVM_VRAM_PHYS,
+			AVM_VRAM_SIZE, IOMMU_READ | IOMMU_WRITE, GFP_KERNEL);
+	if (ret) {
+		DRM_ERROR("avm-vram: iommu_map 1GiB PA 0x%llx failed (%d)\n",
+			  (unsigned long long)AVM_VRAM_PHYS, ret);
+		mutex_lock(&private->mm_lock);
+		drm_mm_remove_node(&avm_vram_mm);
+		mutex_unlock(&private->mm_lock);
+		mutex_unlock(&avm_vram_lock);
+		return ret;
+	}
+
+	avm_vram_iova = avm_vram_mm.start;
+	avm_vram_mapped = true;
+	DRM_INFO("avm-vram: vop_mmu 1GiB PA 0x%llx -> IOVA 0x%llx\n",
+		 (unsigned long long)AVM_VRAM_PHYS,
+		 (unsigned long long)avm_vram_iova);
+	mutex_unlock(&avm_vram_lock);
+	return 0;
+}
+
+static int rockchip_gem_iommu_map_avm(struct rockchip_gem_object *rk_obj,
+				      phys_addr_t phys)
+{
+	int ret;
+
+	if (phys < AVM_VRAM_PHYS ||
+	    phys + rk_obj->base.size > AVM_VRAM_PHYS + AVM_VRAM_SIZE)
+		return -EINVAL;
+	ret = rockchip_avm_vram_ensure(rk_obj->base.dev);
+	if (ret)
+		return ret;
+	rk_obj->dma_addr = avm_vram_iova + (phys - AVM_VRAM_PHYS);
+	rk_obj->size = rk_obj->base.size;
+	rk_obj->flags |= ROCKCHIP_GEM_AVM_VRAM;
+	return 0;
+}
 
 static int rockchip_gem_iommu_map(struct rockchip_gem_object *rk_obj)
 {
@@ -336,7 +414,9 @@ void rockchip_gem_free_object(struct drm_gem_object *obj)
 
 	if (drm_gem_is_imported(obj)) {
 		if (private->domain) {
-			rockchip_gem_iommu_unmap(rk_obj);
+			/* Shared 1GiB avm-vram map stays; only unmap per-BO nodes. */
+			if (!(rk_obj->flags & ROCKCHIP_GEM_AVM_VRAM))
+				rockchip_gem_iommu_unmap(rk_obj);
 		} else {
 			dma_unmap_sgtable(drm->dev, rk_obj->sgt,
 					  DMA_BIDIRECTIONAL, 0);
@@ -494,7 +574,14 @@ rockchip_gem_prime_import_sg_table(struct drm_device *drm,
 	if (IS_ERR(rk_obj))
 		return ERR_CAST(rk_obj);
 
-	if (private->domain)
+	if (private->domain && sg && sg->sgl && !sg_page(sg->sgl)) {
+		phys_addr_t phys = sg_dma_address(sg->sgl);
+
+		rk_obj->sgt = sg;
+		ret = rockchip_gem_iommu_map_avm(rk_obj, phys);
+		if (ret)
+			rk_obj->sgt = NULL;
+	} else if (private->domain)
 		ret = rockchip_gem_iommu_map_sg(drm, attach, sg, rk_obj);
 	else
 		ret = rockchip_gem_dma_map_sg(drm, attach, sg, rk_obj);

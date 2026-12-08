@@ -7,7 +7,12 @@
 #ifndef _ROCKCHIP_DRM_GEM_H
 #define _ROCKCHIP_DRM_GEM_H
 
+#include <linux/bits.h>
+
 #define to_rockchip_obj(x) container_of(x, struct rockchip_gem_object, base)
+
+/* GEM is a window into the one-time 1GiB avm-vram vop_mmu map. Do not unmap. */
+#define ROCKCHIP_GEM_AVM_VRAM	BIT(0)
 
 struct rockchip_gem_object {
 	struct drm_gem_object base;
