@@ -1,0 +1,7 @@
+# SPDX-License-Identifier: GPL-2.0-only
+config XEN_FOREIGN_DMABUF
+	tristate "Export xenforeignmemory-mapped memory as a dma-buf"
+	depends on XEN_AUTO_XLATE
+	depends on DMA_SHARED_BUFFER
+	help
+	  Wraps an already xenforeignmemory_map()'d userspace VA range into a real, PRIME-importable dma-buf, for zero-copy GPU buffer sharing between PVM and a domU.
