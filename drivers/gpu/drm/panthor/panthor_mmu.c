@@ -2197,12 +2197,30 @@ static int panthor_gpuva_sm_step_map(struct drm_gpuva_op *op, void *priv)
 static bool
 iova_mapped_as_huge_page(struct drm_gpuva_op_map *op, u64 addr)
 {
-	struct panthor_gem_object *bo = to_panthor_bo(op->gem.obj);
+	struct panthor_gem_object *bo;
 	const struct page *pg;
-	pgoff_t bo_offset;
+	pgoff_t bo_offset, n_pages;
+
+	if (!op || !op->gem.obj)
+		return false;
+
+	bo = to_panthor_bo(op->gem.obj);
+	/*
+	 * PRIME-imported PHYS carveout BOs have dmap.sgt (sg_dma_address =
+	 * host PA) but no struct-page backing. The reserved no-map range
+	 * never got pages. A VM_BIND remap used to NULL-deref here
+	 * (iova_mapped_as_huge_page → backing.pages[i], x0=0).
+	 */
+	if (!bo->backing.pages)
+		return false;
 
 	bo_offset = addr - op->va.addr + op->gem.offset;
+	n_pages = bo->base.size >> PAGE_SHIFT;
+	if ((bo_offset >> PAGE_SHIFT) >= n_pages)
+		return false;
 	pg = bo->backing.pages[bo_offset >> PAGE_SHIFT];
+	if (!pg)
+		return false;
 
 	return folio_size(page_folio(pg)) >= SZ_2M;
 }
