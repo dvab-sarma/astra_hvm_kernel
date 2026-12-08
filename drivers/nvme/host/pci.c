@@ -9,6 +9,7 @@
 #include <linux/blkdev.h>
 #include <linux/blk-mq-dma.h>
 #include <linux/blk-integrity.h>
+#include <linux/delay.h>
 #include <linux/dmi.h>
 #include <linux/init.h>
 #include <linux/interrupt.h>
@@ -1610,6 +1611,16 @@ static inline bool nvme_poll_cq(struct nvme_queue *nvmeq,
 			        struct io_comp_batch *iob)
 {
 	bool found = false;
+	
+	
+	/* modification here
+	 * In some cases, such as udev trigger, cqe status may update
+	 * a little bit later than MSI, which cause an irq handle missing.
+	 * To workaound, here we will prefetch the status first, and wait
+	 * 1us if we get nothing.
+	 */
+	if (!nvme_cqe_pending(nvmeq))
+		udelay(1);
 
 	while (nvme_cqe_pending(nvmeq)) {
 		found = true;
