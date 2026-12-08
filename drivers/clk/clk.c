@@ -3419,7 +3419,10 @@ static int clk_dump_show(struct seq_file *s, void *data)
 }
 DEFINE_SHOW_ATTRIBUTE(clk_dump);
 
-#undef CLOCK_ALLOW_WRITE_DEBUGFS
+/*
+ * Enabled deliberately for this board: Xen's make_cpus_node() never copies clocks=/operating-points-v2 into Dom0's /cpus node, so cpufreq-dt never attaches and PVM's CPU clusters are stuck at their cold-boot SCMI rate without this debugfs write path (which goes through the normal clk_core_set_rate_nolock(), not a framework bypass).
+ */
+#define CLOCK_ALLOW_WRITE_DEBUGFS
 #ifdef CLOCK_ALLOW_WRITE_DEBUGFS
 /*
  * This can be dangerous, therefore don't provide any real compile time
